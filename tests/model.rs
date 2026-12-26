@@ -102,14 +102,15 @@ fn test_sliding_window_cached_matches_full() {
 fn test_cached_forward_matches_full_across_calls_with_eviction() {
     let tokenizer = Tokenizer::new(Vocab::Byte);
     let model = Model::new(2, 16, 4);
-    // 200 tokens total, cache capacity 150 < 200 so eviction happens, but the
-    // 128-position window fits inside the cache so cached == full forward.
-    let text = "x".repeat(200);
+    // 250 varied tokens in three chunks, cache capacity 150: the third call
+    // runs after eviction (abs_start > 0), but the 128-token window fits.
+    let text: String = (0..250).map(|i| (b'a' + (i % 26) as u8) as char).collect();
     let full = model.forward(&tokenizer.encode(&text));
     let mut cache = KVCache::new(model.n_layers(), 150);
     let mut chunked = model.forward_with_cache(&tokenizer.encode(&text[..100]), &mut cache);
-    chunked.extend(model.forward_with_cache(&tokenizer.encode(&text[100..]), &mut cache));
-    assert_eq!(cache.len(), 150); // eviction occurred
+    chunked.extend(model.forward_with_cache(&tokenizer.encode(&text[100..200]), &mut cache));
+    chunked.extend(model.forward_with_cache(&tokenizer.encode(&text[200..]), &mut cache));
+    assert_eq!(cache.len(), 150); // eviction occurred before the third call
     assert_eq!(full.len(), chunked.len());
     for (a, b) in full.iter().zip(&chunked) {
         assert!((a - b).abs() < 1e-3, "full={a} cached={b}");

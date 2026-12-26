@@ -56,3 +56,10 @@ Commit: `bbc1b38 add model architecture with memory management` on `feature/supe
 - **Issue:** `first` was computed as an absolute position but used directly as a row index into `keys`/`vals` when eviction occurred (`abs_start > 0`), causing misaligned or out-of-bounds attention windows.
 - **Fix:** Converted absolute position to a row-relative index by subtracting `abs_start`, and removed the redundant `if first > last { continue; }` check.
 - **Test added:** `test_cached_forward_matches_full_across_calls_with_eviction` verifies cache capacity 150 < 200 tokens across chunks with active eviction, asserting output matches full forward (`< 1e-3`).
+
+### Fix follow-up: test strengthened (RED proof)
+
+The first draft of `test_cached_forward_matches_full_across_calls_with_eviction` used 200 tokens of all-identical `"x"` in two chunks; it passed on the old buggy code because the inputs were degenerate and the third call (where `abs_start > 0`) never ran. Rewritten to 250 varied tokens (`a..z` cycle) in three chunks (100/100/50) with cache capacity 150 so eviction has occurred before the third call. Verified in an isolated copy of the crate (main tree lib currently does not compile due to Task 3/4 in-progress `cli.rs`/`training.rs`, not touched):
+- FIXED code: maxdiff across full vs chunked = 0 (test PASS).
+- OLD (buggy) indexing: maxdiff = 0.038 → test FAILS, confirming RED.
+Full model test suite: 10/10 existing + new tests pass (debug scratch test used only in the isolated copy, not committed).
