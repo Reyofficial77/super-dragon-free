@@ -31,3 +31,10 @@ fn test_empty_input() {
     assert!(tokens.is_empty());
     assert_eq!(tokenizer.decode(&tokens), "");
 }
+
+#[test]
+fn test_ids_accessor() {
+    let tokenizer = Tokenizer::new(Vocab::Byte);
+    let tokens = tokenizer.encode("AB");
+    assert_eq!(tokens.ids(), &[b'A' as u32, b'B' as u32]);
+}

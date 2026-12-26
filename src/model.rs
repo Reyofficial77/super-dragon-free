@@ -4,7 +4,7 @@
 //!
 //! `shortcut: BPE vocab > 256, int8 KV cache and mmap weights are deferred to later tasks`.
 
-use crate::tokenizer::{TokenStream, Tokenizer, Vocab};
+use crate::tokenizer::TokenStream;
 
 const VOCAB_SIZE: usize = 256;
 /// A token attends only to the previous `WINDOW` positions (keeps attention
@@ -101,6 +101,9 @@ impl KVCache {
 /// A stackable transformer block over `[seq_len, d_model]` hidden states.
 pub trait Layer {
     fn forward(&self, x: &mut [f32], seq_len: usize, pos_offset: usize, cache: &mut LayerCache);
+    /// Parameter tensors, in a fixed order shared with [`Layer::weights_mut`].
+    fn weights(&self) -> Vec<&[f32]>;
+    fn weights_mut(&mut self) -> Vec<&mut [f32]>;
 }
 
 /// Pre-norm block: grouped-query attention then ReLU feed-forward, both residual.
@@ -201,6 +204,20 @@ impl Block {
         cache.append(&k_new, &v_new, kv_dim);
         matmul_rows(&ctx, seq_len, &self.wo, d, d)
     }
+
+    fn weights(&self) -> Vec<&[f32]> {
+        vec![
+            &self.ln1_g, &self.ln1_b, &self.wq, &self.wk, &self.wv, &self.wo, &self.ln2_g,
+            &self.ln2_b, &self.w1, &self.w2,
+        ]
+    }
+
+    fn weights_mut(&mut self) -> Vec<&mut [f32]> {
+        vec![
+            &mut self.ln1_g, &mut self.ln1_b, &mut self.wq, &mut self.wk, &mut self.wv,
+            &mut self.wo, &mut self.ln2_g, &mut self.ln2_b, &mut self.w1, &mut self.w2,
+        ]
+    }
 }
 
 impl Layer for Block {
@@ -225,11 +242,20 @@ impl Layer for Block {
             *a += b;
         }
     }
+
+    fn weights(&self) -> Vec<&[f32]> {
+        Block::weights(self)
+    }
+
+    fn weights_mut(&mut self) -> Vec<&mut [f32]> {
+        Block::weights_mut(self)
+    }
 }
 
 /// Tiny decoder-only model: byte embedding, `n_layers` blocks, tied LM head.
 pub struct Model {
     d_model: usize,
+    n_heads: usize,
     vocab_size: usize,
     embed: Vec<f32>,
     layers: Vec<Box<dyn Layer>>,
@@ -250,6 +276,7 @@ impl Model {
             .collect();
         Self {
             d_model,
+            n_heads,
             vocab_size: VOCAB_SIZE,
             embed,
             layers,
@@ -262,15 +289,68 @@ impl Model {
         self.layers.len()
     }
 
+    pub fn d_model(&self) -> usize {
+        self.d_model
+    }
+
+    pub fn n_heads(&self) -> usize {
+        self.n_heads
+    }
+
+    /// Number of parameters stored in [`Model::weights`].
+    pub fn param_count(&self) -> usize {
+        self.embed.len()
+            + self.ln_f_g.len()
+            + self.ln_f_b.len()
+            + self.layers.iter().map(|l| l.weights().iter().map(|w| w.len()).sum::<usize>()).sum::<usize>()
+    }
+
+    /// Flat parameter vector: embedding rows, final-norm gain/bias, then each
+    /// layer's tensors in [`Layer::weights`] order.
+    pub fn weights(&self) -> Vec<f32> {
+        let mut out = self.embed.clone();
+        out.extend_from_slice(&self.ln_f_g);
+        out.extend_from_slice(&self.ln_f_b);
+        for layer in &self.layers {
+            for w in layer.weights() {
+                out.extend_from_slice(w);
+            }
+        }
+        out
+    }
+
+    /// Copy a flat parameter vector (layout of [`Model::weights`]) into this
+    /// model. Errors when the length does not match [`Model::param_count`].
+    pub fn load_weights(&mut self, flat: &[f32]) -> Result<(), String> {
+        let expected = self.param_count();
+        if flat.len() != expected {
+            return Err(format!("expected {expected} weights, got {}", flat.len()));
+        }
+        let mut at = 0;
+        let copy = |dst: &mut [f32], at: &mut usize| {
+            dst.copy_from_slice(&flat[*at..*at + dst.len()]);
+            *at += dst.len();
+        };
+        copy(&mut self.embed, &mut at);
+        copy(&mut self.ln_f_g, &mut at);
+        copy(&mut self.ln_f_b, &mut at);
+        for layer in &mut self.layers {
+            for w in layer.weights_mut() {
+                copy(w, &mut at);
+            }
+        }
+        Ok(())
+    }
+
     /// One next-token logit per input position: the largest LM-head logit.
     pub fn forward(&self, tokens: &TokenStream) -> Vec<f32> {
-        self.run(&token_ids(tokens), None)
+        self.run(tokens.ids(), None)
     }
 
     /// Like [`Model::forward`], keeping K/V in `cache` across calls so
     /// repeated calls reuse past context (bounded to the cache's capacity).
     pub fn forward_with_cache(&self, tokens: &TokenStream, cache: &mut KVCache) -> Vec<f32> {
-        self.run(&token_ids(tokens), Some(cache))
+        self.run(tokens.ids(), Some(cache))
     }
 
     fn run(&self, ids: &[u32], cache: Option<&mut KVCache>) -> Vec<f32> {
@@ -314,12 +394,6 @@ impl Model {
         }
         logits
     }
-}
-
-/// `TokenStream` keeps its ids private; byte-level decode round-trips ids
-/// 0..=255 exactly, which is every id `Tokenizer::encode` produces today.
-fn token_ids(tokens: &TokenStream) -> Vec<u32> {
-    Tokenizer::new(Vocab::Byte).decode(tokens).into_bytes().into_iter().map(u32::from).collect()
 }
 
 /// Deterministic xorshift64 PRNG so model weights are reproducible per seed.

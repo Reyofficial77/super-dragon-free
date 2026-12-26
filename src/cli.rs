@@ -10,11 +10,14 @@ use crate::model::Model;
 use crate::tokenizer::Tokenizer;
 use crate::training::{TrainResult, TrainingState};
 
+/// Default maximum generation token budget.
+const GENERATE_TOKEN_BUDGET: usize = 16;
+
 /// Generate a response for `input` via `TrainingState::generate` (small default
 /// budget) and never return an empty string.
 pub fn chat(state: &mut TrainingState, input: &str) -> String {
     let prompt = if input.is_empty() { " " } else { input };
-    let reply = state.generate(prompt, 16);
+    let reply = state.generate(prompt, GENERATE_TOKEN_BUDGET);
     if reply.is_empty() {
         String::from(" ")
     } else {

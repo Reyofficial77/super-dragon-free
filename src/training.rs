@@ -1,8 +1,5 @@
 //! Minimal training engine: one cross-entropy-style loss per `train_step`,
 //! plus JSON checkpoints under `/data/super-dragon/checkpoints`.
-//!
-//! `shortcut: weights and optimizer state are not persisted; a checkpoint only
-//! stores step/loss/n_layers and rebuilds a fresh Model(4, 32, 4) on load`.
 
 use std::fs;
 use std::io;
@@ -25,12 +22,15 @@ pub struct TrainResult {
     pub loss: f32,
 }
 
-/// On-disk checkpoint metadata (serde_json-serialised).
+/// On-disk checkpoint metadata and weights (serde_json-serialised).
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub struct Checkpoint {
     pub step: u64,
     pub loss: f32,
     pub n_layers: usize,
+    pub d_model: usize,
+    pub n_heads: usize,
+    pub weights: Vec<f32>,
 }
 
 /// Holds the model and tokenizer being trained.
@@ -44,6 +44,26 @@ pub struct TrainingState {
 impl TrainingState {
     pub fn new(model: Model, tokenizer: Tokenizer) -> Self {
         Self { model, tokenizer, step: 0, last_loss: 0.0 }
+    }
+
+    /// Restore or create a TrainingState from a checkpoint, using the given tokenizer.
+    pub fn from_checkpoint(ckpt: Checkpoint, tokenizer: Tokenizer) -> Result<Self, String> {
+        let mut model = Model::new(ckpt.n_layers, ckpt.d_model, ckpt.n_heads);
+        model.load_weights(&ckpt.weights)?;
+        Ok(Self {
+            model,
+            tokenizer,
+            step: ckpt.step,
+            last_loss: ckpt.loss,
+        })
+    }
+
+    pub fn model(&self) -> &Model {
+        &self.model
+    }
+
+    pub fn model_mut(&mut self) -> &mut Model {
+        &mut self.model
     }
 
     /// Mean next-token loss over `data`'s tokens. Fewer than two tokens has
@@ -86,7 +106,14 @@ pub fn save_checkpoint(state: &TrainingState, name: &str) -> io::Result<String> 
     let dir = checkpoint_dir();
     fs::create_dir_all(&dir)?;
     let path = dir.join(format!("{name}.json"));
-    let ckpt = Checkpoint { step: state.step, loss: state.last_loss, n_layers: state.model.n_layers() };
+    let ckpt = Checkpoint {
+        step: state.step,
+        loss: state.last_loss,
+        n_layers: state.model.n_layers(),
+        d_model: state.model.d_model(),
+        n_heads: state.model.n_heads(),
+        weights: state.model.weights(),
+    };
     fs::write(&path, serde_json::to_string(&ckpt)?)?;
     Ok(path.to_string_lossy().into_owned())
 }
@@ -124,5 +151,25 @@ mod tests {
         let mut state = TrainingState::new(model, tokenizer);
         let result = state.train_step("a");
         assert_eq!(result.loss, 1.0);
+    }
+
+    #[test]
+    fn test_checkpoint_weights_round_trip() {
+        let model = Model::new(4, 32, 4);
+        let tokenizer = Tokenizer::new(Vocab::Byte);
+        let mut state = TrainingState::new(model, tokenizer);
+        state.train_step("hello world");
+
+        let path = save_checkpoint(&state, "test_weights_ckpt").unwrap();
+        assert!(!path.is_empty());
+
+        let loaded = load_checkpoint("test_weights_ckpt").unwrap().unwrap();
+        assert_eq!(loaded.step, 1);
+        assert_eq!(loaded.n_layers, 4);
+        assert!(!loaded.weights.is_empty());
+
+        let restored = TrainingState::from_checkpoint(loaded, Tokenizer::new(Vocab::Byte)).unwrap();
+        assert_eq!(restored.step(), 1);
+        assert_eq!(restored.model().weights(), state.model().weights());
     }
 }

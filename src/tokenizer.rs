@@ -19,6 +19,10 @@ impl TokenStream {
     pub fn is_empty(&self) -> bool {
         self.tokens.is_empty()
     }
+
+    pub fn ids(&self) -> &[u32] {
+        &self.tokens
+    }
 }
 
 /// Byte-level tokenizer. Canonical pair is `encode`/`decode`;
@@ -45,8 +49,35 @@ impl Tokenizer {
         self.encode(text)
     }
 
+    /// Byte-level decode; ids above 255 are not byte ids and render as
+    /// U+FFFD instead of aliasing onto a low byte.
     pub fn decode(&self, tokens: &TokenStream) -> String {
-        let bytes: Vec<u8> = tokens.tokens.iter().map(|&id| id as u8).collect();
-        String::from_utf8_lossy(&bytes).into_owned()
+        let mut out = String::new();
+        let mut buf: Vec<u8> = Vec::new();
+        for &id in tokens.ids() {
+            match u8::try_from(id) {
+                Ok(b) => buf.push(b),
+                Err(_) => {
+                    out.push_str(&String::from_utf8_lossy(&buf));
+                    buf.clear();
+                    out.push(char::REPLACEMENT_CHARACTER);
+                }
+            }
+        }
+        out.push_str(&String::from_utf8_lossy(&buf));
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decode_out_of_range_id_does_not_alias_byte() {
+        let tokenizer = Tokenizer::new(Vocab::Byte);
+        // 0x141 = 321, low byte would alias to 'A' if cast unchecked.
+        let tokens = TokenStream { tokens: vec![b'A' as u32, 0x141, b'B' as u32] };
+        assert_eq!(tokenizer.decode(&tokens), "A\u{FFFD}B");
     }
 }
