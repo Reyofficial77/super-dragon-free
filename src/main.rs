@@ -11,7 +11,10 @@ fn main() {
             let model = Model::new(4, 32, 4);
             let tokenizer = Tokenizer::new(Vocab::Byte);
             let mut state = TrainingState::new(model, tokenizer);
-            println!("{}", cli::chat(&mut state, &input));
+            match input {
+                Some(input) => println!("{}", cli::chat(&mut state, &input)),
+                None => cli::chat_repl(&mut state),
+            }
         }
         Command::Train { data } => {
             let text = std::fs::read_to_string(&data).unwrap_or_else(|e| {

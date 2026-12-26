@@ -41,11 +41,12 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Chat with the model.
+    /// Chat with the model. With `--input` it answers once; without it, it
+    /// drops into an interactive REPL (like `ollama run`).
     Chat {
         /// Input text to generate a response for.
         #[arg(long)]
-        input: String,
+        input: Option<String>,
     },
     /// Train the model on a data file.
     Train {
@@ -54,14 +55,27 @@ pub enum Command {
         data: String,
     },
 }
-
-// Task 3 owns `TrainingState::generate` per the LAPORAN contract but has not
-// landed it yet; this inherent stub keeps Task 4 compiling. Remove it as soon
-// as Task 3 adds the real greedy-decoding `generate` (two inherent methods
-// with the same name will not compile).
-// shortcut: echo stub, remove when Task 3 supplies TrainingState::generate.
-impl TrainingState {
-    pub fn generate(&self, prompt: &str, _max_tokens: usize) -> String {
-        prompt.to_string()
+pub fn chat_repl(state: &mut TrainingState) -> ! {
+    use std::io::{BufRead, Write};
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    loop {
+        print!(">>> ");
+        stdout.flush().ok();
+        let mut line = String::new();
+        match stdin.lock().read_line(&mut line) {
+            Ok(0) => break, // EOF (Ctrl-D)
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let input = line.trim();
+        if input.is_empty() {
+            continue;
+        }
+        match input {
+            "/bye" | "bye" | "quit" | "exit" => break,
+            _ => println!("{}", chat(state, input)),
+        }
     }
+    std::process::exit(0);
 }

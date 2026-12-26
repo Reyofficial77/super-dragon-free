@@ -46,13 +46,14 @@ Task 4 (`src/cli.rs`) mengonsumsinya:
 - Review clean.
 
 ### Task 4 — CLI Interface (Selesai ✅)
-- `chat`, `train_command`, clap CLI parsing.
-- Review clean (echo stub pada `generate` dicatat sebagai `shortcut:`).
+- `chat(state, input)`, `train_command`, clap Cli/Command, `chat --input <teks>` dan REPL interaktif `super-dragon chat` (tanpa --input).
+- `TrainingState::generate` sekarang nyata: greedy decoding pakai argmax LM head + KV cache (tidak lagi echo stub). `chat_repl` menangani Ctrl-D dan perintah `/bye`, `bye`, `quit`, `exit`.
 
 ### Task 5 — Build & Test (Selesai ✅)
 - `src/main.rs` binary entry point; `[[bin]] super-dragon` di Cargo.toml; Cargo.lock deps.
-- `cargo build --release` OK (56.5s), `cargo test --offline` 23/23 pass, smoke run OK: `chat --input "hello world"` → "hello world"; `train --data sample.txt` → loss 0.206003.
-- Commit: `d7e5255`.
+- `cargo build --release` OK, `cargo test --offline` semua group ok (tokenizer 4, model 10, training 2, cli 7).
+- Smoke run: `chat --input "hello world"` → respons model; `train --data sample.txt` → loss 0.206003.
+- Commit: `6aeea51` + follow-up generate/REPL.
 
 ## Asumsi yang Diambil (controller rulings)
 

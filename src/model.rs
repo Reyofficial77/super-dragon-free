@@ -353,6 +353,40 @@ impl Model {
         self.run(tokens.ids(), Some(cache))
     }
 
+    /// Argmax vocab id for the last position only; reuses the cached trunk
+    /// so generation costs one token per call instead of re-running the
+    /// whole context.
+    pub fn forward_argmax(&self, tokens: &TokenStream, cache: &mut KVCache) -> Option<u32> {
+        let n = tokens.len();
+        if n == 0 {
+            return None;
+        }
+        let d = self.d_model;
+        let mut x = vec![0.0f32; n * d];
+        for (i, &id) in tokens.ids().iter().enumerate() {
+            let row = (id as usize % self.vocab_size) * d;
+            x[i * d..(i + 1) * d].copy_from_slice(&self.embed[row..row + d]);
+        }
+        assert_eq!(cache.layers.len(), self.layers.len(), "KV cache built for a different number of layers");
+        let pos_offset = cache.seen;
+        for (layer, layer_cache) in self.layers.iter().zip(cache.layers.iter_mut()) {
+            layer.forward(&mut x, n, pos_offset, layer_cache);
+        }
+        cache.seen += n;
+        let h = layer_norm_rows(&x[(n - 1) * d..], 1, d, &self.ln_f_g, &self.ln_f_b);
+        let mut best_id = 0u32;
+        let mut best = f32::NEG_INFINITY;
+        for v in 0..self.vocab_size {
+            let w = &self.embed[v * d..(v + 1) * d];
+            let score: f32 = h.iter().zip(w).map(|(a, b)| a * b).sum();
+            if score > best {
+                best = score;
+                best_id = v as u32;
+            }
+        }
+        Some(best_id)
+    }
+
     fn run(&self, ids: &[u32], cache: Option<&mut KVCache>) -> Vec<f32> {
         let n = ids.len();
         if n == 0 {

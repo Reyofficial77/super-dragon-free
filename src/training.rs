@@ -58,6 +58,32 @@ impl TrainingState {
         })
     }
 
+    /// Greedy generation: feed the prompt once, then repeatedly predict the
+    /// next byte via the argmax LM head and append it. Falls back to the
+    /// prompt itself when generation yields nothing (keeps chat non-empty).
+    pub fn generate(&self, prompt: &str, max_tokens: usize) -> String {
+        if prompt.is_empty() || max_tokens == 0 {
+            return prompt.to_string();
+        }
+        let mut ids: Vec<u32> = self.tokenizer.encode(prompt).ids().to_vec();
+        let mut cache = crate::model::KVCache::new(self.model.n_layers(), 512);
+        let mut out = Vec::new();
+        for _ in 0..max_tokens {
+            let next = self.model.forward_argmax(&crate::tokenizer::TokenStream::from_ids(ids.clone()), &mut cache);
+            match next {
+                Some(id) if (1..=255).contains(&id) => {
+                    out.push(id as u8);
+                    ids.push(id);
+                }
+                _ => break, // NUL (id 0) or empty stop marker
+            }
+        }
+        if out.is_empty() {
+            return prompt.to_string();
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
     pub fn model(&self) -> &Model {
         &self.model
     }

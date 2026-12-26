@@ -23,6 +23,10 @@ impl TokenStream {
     pub fn ids(&self) -> &[u32] {
         &self.tokens
     }
+
+    pub fn from_ids(ids: Vec<u32>) -> Self {
+        Self { tokens: ids }
+    }
 }
 
 /// Byte-level tokenizer. Canonical pair is `encode`/`decode`;
