@@ -171,15 +171,13 @@ impl Block {
         let mut ctx = vec![0.0f32; seq_len * d];
         for i in 0..seq_len {
             let t = pos_offset + i; // absolute position of the query token
-            // Sliding window [t + 1 - WINDOW, t], clamped to cached rows.
-            let first = (((t as isize) + 1 - WINDOW as isize)
+            // Sliding window [t + 1 - WINDOW, t] in absolute positions,
+            // converted to a row index relative to the first cached row.
+            let first = ((t as isize + 1 - WINDOW as isize)
                 .max(abs_start as isize)
-                .max(0) as usize)
-                .min(prev_len + i);
+                - abs_start as isize)
+                .max(0) as usize;
             let last = prev_len + i; // causal limit: the query's own row
-            if first > last {
-                continue;
-            }
             for head in 0..self.n_heads {
                 let kv_head = head / group;
                 let qh = &q[i * d + head * self.head_dim..][..self.head_dim];

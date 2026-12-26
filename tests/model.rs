@@ -99,6 +99,24 @@ fn test_sliding_window_cached_matches_full() {
 }
 
 #[test]
+fn test_cached_forward_matches_full_across_calls_with_eviction() {
+    let tokenizer = Tokenizer::new(Vocab::Byte);
+    let model = Model::new(2, 16, 4);
+    // 200 tokens total, cache capacity 150 < 200 so eviction happens, but the
+    // 128-position window fits inside the cache so cached == full forward.
+    let text = "x".repeat(200);
+    let full = model.forward(&tokenizer.encode(&text));
+    let mut cache = KVCache::new(model.n_layers(), 150);
+    let mut chunked = model.forward_with_cache(&tokenizer.encode(&text[..100]), &mut cache);
+    chunked.extend(model.forward_with_cache(&tokenizer.encode(&text[100..]), &mut cache));
+    assert_eq!(cache.len(), 150); // eviction occurred
+    assert_eq!(full.len(), chunked.len());
+    for (a, b) in full.iter().zip(&chunked) {
+        assert!((a - b).abs() < 1e-3, "full={a} cached={b}");
+    }
+}
+
+#[test]
 fn test_cached_forward_matches_full_forward() {
     let tokenizer = Tokenizer::new(Vocab::Byte);
     let model = Model::new(2, 16, 4);
