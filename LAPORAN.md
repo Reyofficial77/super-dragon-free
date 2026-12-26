@@ -8,9 +8,9 @@ Status ringkasan semua task. Di-update oleh main agent setiap task selesai.
 |---|---|---|---|---|---|
 | 1 | Tokenizer | ✅ Selesai | 4df6b5d..e0d6677 | Approved (spec ✅) | 2 minor diparkir (lihat ledger) |
 | 2 | Model Architecture | ✅ Selesai | e0d6677..574c4eb | Approved (fix round 1) | KV cache eviction index diperbaiki; 10 model tests |
-| 3 | Training Engine | ✅ Selesai | 574c4eb..61449e9 | Approved | TrainingState, train_step, JSON checkpoints under /data |
-| 4 | CLI Interface | ✅ Selesai | 61449e9..42f862f | Approved | chat, train_command, clap CLI parsing; generate masih echo stub |
-| 5 | Build & Test | 🔄 Berjalan | — | — | Implementasi: src/main.rs + Cargo.toml/lock integrate |
+| 3 | Training Engine | ✅ Selesai | 574c4eb..61449e9 | Approved | TrainingState, train_step, JSON checkpoints with weights (post fix wave) |
+| 4 | CLI Interface | ✅ Selesai | 61449e9..42f862f | Approved | chat, train_command, clap CLI parsing; generate masih echo stub (shortcut:) |
+| 5 | Build & Test | ✅ Selesai | 42f862f..d7e5255 | Approved (final review wave 1) | src/main.rs + Cargo.toml/lock integrate; 26/26 test, release build OK |
 
 ## Kontrak Interface (dipin untuk eksekusi paralel Task 3 & 4)
 
@@ -49,8 +49,10 @@ Task 4 (`src/cli.rs`) mengonsumsinya:
 - `chat`, `train_command`, clap CLI parsing.
 - Review clean (echo stub pada `generate` dicatat sebagai `shortcut:`).
 
-### Task 5 — Build & Test (Berjalan 🔄)
-- Membuat `src/main.rs` binary entry point untuk menghubungkan clap CLI (`super-dragon chat` / `super-dragon train`), serta integrasi penuh seluruh modul.
+### Task 5 — Build & Test (Selesai ✅)
+- `src/main.rs` binary entry point; `[[bin]] super-dragon` di Cargo.toml; Cargo.lock deps.
+- `cargo build --release` OK (56.5s), `cargo test --offline` 23/23 pass, smoke run OK: `chat --input "hello world"` → "hello world"; `train --data sample.txt` → loss 0.206003.
+- Commit: `d7e5255`.
 
 ## Asumsi yang Diambil (controller rulings)
 
