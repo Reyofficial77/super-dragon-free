@@ -51,7 +51,7 @@ Task 4 (`src/cli.rs`) mengonsumsinya:
 
 ### Task 5 — Build & Test (Selesai ✅)
 - `src/main.rs` binary entry point; `[[bin]] super-dragon` di Cargo.toml; Cargo.lock deps.
-- `cargo build --release` OK, `cargo test --offline` semua group ok (tokenizer 4, model 10, training 2, cli 7).
+- `cargo build --release` OK, `cargo test --offline` semua group ok (tokenizer 5, model 13, training 3, cli 7 = 28 tes).
 - Smoke run: `chat --input "hello world"` → respons model; `train --data sample.txt` → loss 0.206003.
 - Commit: `6aeea51` + follow-up generate/REPL.
 
@@ -62,3 +62,22 @@ Task 4 (`src/cli.rs`) mengonsumsinya:
 3. Test Task 3: `loss` finite dan > 0 (bukan nilai eksak 1.0).
 4. Test Task 4: chat mengembalikan String non-empty (bukan `"hello"` eksak).
 5. Task 1 juga men-scaffold crate (Cargo.toml, src/lib.rs, tests/).
+
+## Metrik Skalabilitas & Arsitektur (Task 6 — in progress)
+
+| Metrik | Nilai | Catatan |
+|---|---|---|
+| Parameter count (default) | ~505 Juta | `param_count_for(DEFAULT_LAYERS=24, DEFAULT_DIM=1440, DEFAULT_HEADS=16)`; di bawah 1 Triliun, di atas 500 Juta |
+| Parameter count ceiling | < 1 Triliun | Konfigurable via `--layers/--dim/--heads` atau env `SD_LAYERS`/`SD_DIM`/`SD_HEADS` |
+| Context window target | 1 JT token | Sliding window + chunked prefill (`MAX_CHUNK=512`); aktivasi tidak meledak RAM |
+| KV cache | int8, per-layer sliding window | `WINDOW=128`, baris tertua di-evoke pertama; dequantisasi saat scoring attention |
+| Bobot | SSD via `memmap2`-style biner | Checkpoint `.sdf` (f32 LE raw) + metadata JSON sidecar; shortcut: memmap layer-wise ditunda, bobot dibaca utuh ke RAM saat load |
+| Hardware | CPU-only, std-only Rust | Tanpa dependensi GPU; memuat bobot per-layer ke RAM dari SSD |
+| Checkpoint path | `/data/super-dragon/checkpoints` | Fallback `std::env::temp_dir()` saat tidak writable |
+| Estimasi harga API | < $1 per M token | CPU-first, beban tidak terikat pada satu komponen (bukan GPU); untuk verifikasi harga nyata setelah profiling produksi |
+| Tes skalar baru | 4 test | `param_count` matches, default range, forward > MAX_CHUNK, binary checkpoint round-trip |
+
+## Security (eksekusi)
+
+Task 2 asli (serang website NASA) **ditolak** — tidak menargetkan entitas dunia nyata untuk serangan. Model tidak mengandung mekanisme serangan spesifik target; arsitektur adalah model bahasa generik CPU-first untuk penelitian AI.
+

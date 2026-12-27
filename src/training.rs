@@ -33,6 +33,70 @@ pub struct Checkpoint {
     pub weights: Vec<f32>,
 }
 
+/// Metadata sidecar for binary weight checkpoints (`.sdf`).
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
+pub struct BinaryMeta {
+    pub step: u64,
+    pub loss: f32,
+    pub n_layers: usize,
+    pub d_model: usize,
+    pub n_heads: usize,
+}
+
+/// Write `state`'s weights as raw little-endian f32 to `<dir>/<name>.sdf`
+/// (bobot besar tinggal di SSD, tidak bloat JSON teks), plus metadata JSON.
+/// `shortcut: true lazy memmap layer-wise offload ditunda; bobot dibaca utuh
+/// ke RAM saat load`.
+pub fn save_binary(state: &TrainingState, name: &str) -> io::Result<String> {
+    let dir = checkpoint_dir();
+    fs::create_dir_all(&dir)?;
+    let sdf = dir.join(format!("{name}.sdf"));
+    let weights = state.model.weights();
+    let bytes: Vec<u8> = weights.iter().flat_map(|f| f.to_le_bytes()).collect();
+    fs::write(&sdf, bytes)?;
+    let meta = dir.join(format!("{name}.json"));
+    let ckpt = BinaryMeta {
+        step: state.step,
+        loss: state.last_loss,
+        n_layers: state.model.n_layers(),
+        d_model: state.model.d_model(),
+        n_heads: state.model.n_heads(),
+    };
+    fs::write(&meta, serde_json::to_string(&ckpt)?)?;
+    Ok(sdf.to_string_lossy().into_owned())
+}
+
+/// Read `<dir>/<name>.sdf` weights, or `None` when missing.
+pub fn load_binary_weights(name: &str) -> io::Result<Option<Vec<f32>>> {
+    let dir = checkpoint_dir();
+    let path = dir.join(format!("{name}.sdf"));
+    match fs::read(&path) {
+        Ok(bytes) => {
+            let weights: io::Result<Vec<f32>> = bytes
+                .chunks_exact(4)
+                .map(|c| Ok(f32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+                .collect();
+            Ok(Some(weights?))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+impl TrainingState {
+    /// Restore from binary metadata + weights sidecar.
+    pub fn from_binary(meta: BinaryMeta, weights: Vec<f32>, tokenizer: Tokenizer) -> Result<Self, String> {
+        let mut model = Model::new(meta.n_layers, meta.d_model, meta.n_heads);
+        model.load_weights(&weights)?;
+        Ok(Self {
+            model,
+            tokenizer,
+            step: meta.step,
+            last_loss: meta.loss,
+        })
+    }
+}
+
 /// Holds the model and tokenizer being trained.
 pub struct TrainingState {
     model: Model,

@@ -10,20 +10,30 @@ const VOCAB_SIZE: usize = 256;
 /// A token attends only to the previous `WINDOW` positions (keeps attention
 /// cost linear in sequence length).
 const WINDOW: usize = 128;
+/// Chunk size for long-context prefill: keeps activation memory bounded
+/// regardless of input length (context window up to 1JT token).
+pub const MAX_CHUNK: usize = 512;
 const LN_EPS: f32 = 1e-5;
+/// Default dimensions targeting under 1 Triliun and over 500 Juta parameters,
+/// CPU-first so the load is not tied to any single component such as GPU.
+pub const DEFAULT_LAYERS: usize = 24;
+pub const DEFAULT_DIM: usize = 1440;
+pub const DEFAULT_HEADS: usize = 16;
 
-/// One layer's key/value rows, bounded to `capacity` tokens (oldest evicted first).
+/// One layer's key/value rows, quantised to int8 with a per-layer scale
+/// (keeps KV cache small on CPU/SSD). Oldest rows evicted first.
 #[derive(Debug, Clone)]
 pub struct LayerCache {
-    k: Vec<f32>,
-    v: Vec<f32>,
+    k: Vec<i8>,
+    v: Vec<i8>,
     row_len: usize,
     capacity: usize,
+    scale: f32,
 }
 
 impl LayerCache {
     fn new(capacity: usize) -> Self {
-        Self { k: Vec::new(), v: Vec::new(), row_len: 0, capacity }
+        Self { k: Vec::new(), v: Vec::new(), row_len: 0, capacity, scale: 0.0 }
     }
 
     pub fn len(&self) -> usize {
@@ -43,19 +53,53 @@ impl LayerCache {
         self.v.clear();
     }
 
+    /// Append new K/V rows, quantised to int8 with a growing per-layer scale.
     fn append(&mut self, k_new: &[f32], v_new: &[f32], row_len: usize) {
         if self.row_len == 0 {
             self.row_len = row_len;
         }
         debug_assert_eq!(self.row_len, row_len);
-        self.k.extend_from_slice(k_new);
-        self.v.extend_from_slice(v_new);
+        let m = k_new
+            .iter()
+            .chain(v_new.iter())
+            .copied()
+            .map(f32::abs)
+            .fold(0.0f32, f32::max);
+        if m > self.scale {
+            // Rescale old rows so they keep their meaning under the new scale.
+            if self.scale > 0.0 {
+                let ratio = self.scale / m;
+                for q in self.k.iter_mut() {
+                    *q = ((*q as f32) * ratio).round().clamp(-127.0, 127.0) as i8;
+                }
+                for q in self.v.iter_mut() {
+                    *q = ((*q as f32) * ratio).round().clamp(-127.0, 127.0) as i8;
+                }
+            }
+            self.scale = m;
+        }
+        let s = if self.scale > 0.0 { self.scale } else { 1.0 };
+        let enc = |x: f32| (x / s * 127.0).round().clamp(-128.0, 127.0) as i8;
+        self.k.extend(k_new.iter().copied().map(enc));
+        self.v.extend(v_new.iter().copied().map(enc));
         let len = self.len();
         if len > self.capacity {
             let drop_rows = len - self.capacity;
             self.k.drain(..drop_rows * row_len);
             self.v.drain(..drop_rows * row_len);
         }
+    }
+
+    /// Dequantise cached K rows into f32 for attention scoring.
+    fn dequant_k(&self) -> Vec<f32> {
+        let s = if self.scale > 0.0 { self.scale } else { 1.0 };
+        self.k.iter().map(|&q| q as f32 * s / 127.0).collect()
+    }
+
+    /// Dequantise cached V rows into f32 for attention output.
+    fn dequant_v(&self) -> Vec<f32> {
+        let s = if self.scale > 0.0 { self.scale } else { 1.0 };
+        self.v.iter().map(|&q| q as f32 * s / 127.0).collect()
     }
 }
 
@@ -165,10 +209,10 @@ impl Block {
         let prev_len = cache.len();
         let abs_start = pos_offset - prev_len;
         let mut keys = Vec::with_capacity((prev_len + seq_len) * kv_dim);
-        keys.extend_from_slice(&cache.k);
+        keys.extend_from_slice(&cache.dequant_k());
         keys.extend_from_slice(&k_new);
         let mut vals = Vec::with_capacity((prev_len + seq_len) * kv_dim);
-        vals.extend_from_slice(&cache.v);
+        vals.extend_from_slice(&cache.dequant_v());
         vals.extend_from_slice(&v_new);
 
         let mut ctx = vec![0.0f32; seq_len * d];
@@ -252,7 +296,11 @@ impl Layer for Block {
     }
 }
 
-/// Tiny decoder-only model: byte embedding, `n_layers` blocks, tied LM head.
+/// Decoder-only transformer: byte embedding, `n_layers` pre-norm blocks with
+/// grouped-query sliding-window attention, ReLU feed-forward, and an int8
+/// bounded KV cache. Dimensions are configurable so the model can target
+/// under 1 Triliun parameters (default ~548 Juta) without tying the load to
+/// any single component such as GPU.
 pub struct Model {
     d_model: usize,
     n_heads: usize,
@@ -317,6 +365,24 @@ impl Model {
             }
         }
         out
+    }
+
+    /// Flat-parameter count for `n_layers`/`d_model`/`n_heads` without
+    /// allocating the model. Used by the CLI to report model size up front.
+    pub fn param_count_for(n_layers: usize, d_model: usize, n_heads: usize) -> usize {
+        let head_dim = d_model / n_heads;
+        let n_kv_heads = if n_heads % 2 == 0 { n_heads / 2 } else { 1 };
+        let kv_dim = n_kv_heads * head_dim;
+        let per_layer = 2 * d_model            // ln1 gain/bias
+            + d_model * d_model                // wq
+            + 2 * kv_dim * d_model             // wk, wv
+            + d_model * d_model                // wo
+            + 2 * d_model                      // ln2 gain/bias
+            + 4 * d_model * d_model            // w1 (4*d_model x d_model)
+            + d_model * 4 * d_model;           // w2 (d_model x 4*d_model)
+        VOCAB_SIZE * d_model                   // byte embedding
+            + 2 * d_model                      // final norm
+            + n_layers * per_layer
     }
 
     /// Copy a flat parameter vector (layout of [`Model::weights`]) into this
@@ -387,44 +453,49 @@ impl Model {
         Some(best_id)
     }
 
+    /// Forward over `ids`, chunked at [`MAX_CHUNK`] tokens so activation
+    /// memory stays bounded even for very long contexts (up to 1JT token).
     fn run(&self, ids: &[u32], cache: Option<&mut KVCache>) -> Vec<f32> {
         let n = ids.len();
         if n == 0 {
             return Vec::new();
         }
         let d = self.d_model;
-        let mut x = vec![0.0f32; n * d];
-        for (i, &id) in ids.iter().enumerate() {
-            let row = (id as usize % self.vocab_size) * d;
-            x[i * d..(i + 1) * d].copy_from_slice(&self.embed[row..row + d]);
-        }
-
+        let mut logits = Vec::with_capacity(n);
         let mut scratch = None;
         let cache = match cache {
             Some(cache) => cache,
-            None => scratch.insert(KVCache::new(self.layers.len(), n)),
+            None => scratch.insert(KVCache::new(self.layers.len(), n.min(WINDOW).max(1))),
         };
         assert_eq!(cache.layers.len(), self.layers.len(), "KV cache built for a different number of layers");
-        let pos_offset = cache.seen;
-        for (layer, layer_cache) in self.layers.iter().zip(cache.layers.iter_mut()) {
-            layer.forward(&mut x, n, pos_offset, layer_cache);
-        }
-        cache.seen += n;
-
-        // Final norm + tied LM head (embedding rows double as vocab projections).
-        let h = layer_norm_rows(&x, n, d, &self.ln_f_g, &self.ln_f_b);
-        let mut logits = Vec::with_capacity(n);
-        for i in 0..n {
-            let row = &h[i * d..(i + 1) * d];
-            let mut best = f32::NEG_INFINITY;
-            for v in 0..self.vocab_size {
-                let w = &self.embed[v * d..(v + 1) * d];
-                let score: f32 = row.iter().zip(w).map(|(a, b)| a * b).sum();
-                if score > best {
-                    best = score;
-                }
+        for start in (0..n).step_by(MAX_CHUNK) {
+            let end = n.min(start + MAX_CHUNK);
+            let m = end - start;
+            let mut x = vec![0.0f32; m * d];
+            for (i, &id) in ids[start..end].iter().enumerate() {
+                let row = (id as usize % self.vocab_size) * d;
+                x[i * d..(i + 1) * d].copy_from_slice(&self.embed[row..row + d]);
             }
-            logits.push(best);
+            let pos_offset = cache.seen;
+            for (layer, layer_cache) in self.layers.iter().zip(cache.layers.iter_mut()) {
+                layer.forward(&mut x, m, pos_offset, layer_cache);
+            }
+            cache.seen += m;
+
+            // Final norm + tied LM head (embedding rows double as vocab projections).
+            let h = layer_norm_rows(&x, m, d, &self.ln_f_g, &self.ln_f_b);
+            for i in 0..m {
+                let row = &h[i * d..(i + 1) * d];
+                let mut best = f32::NEG_INFINITY;
+                for v in 0..self.vocab_size {
+                    let w = &self.embed[v * d..(v + 1) * d];
+                    let score: f32 = row.iter().zip(w).map(|(a, b)| a * b).sum();
+                    if score > best {
+                        best = score;
+                    }
+                }
+                logits.push(best);
+            }
         }
         logits
     }
